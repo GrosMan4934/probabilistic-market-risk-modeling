@@ -1,13 +1,14 @@
 import numpy as np
 from numba import njit
-from scipy.stats import norm
 from scipy.special import logsumexp
-from utils import logsumexp2
+from utils import logsumexp2, mixture_cdf, mixture_risk, mixture_sample_tail
 from sklearn.cluster import KMeans
 from models.base import BaseTimeSeriesModel
 
+em_tol = 1e-6
+
 @njit
-def EM(x, pi, mu, var, max_iter=10000, tol=1e-6, eps=1e-6):
+def EM(x, pi, mu, var, max_iter=10000, tol=em_tol, eps=1e-6):
     x = np.asarray(x)
     n = len(x)
 
@@ -106,15 +107,21 @@ def EM(x, pi, mu, var, max_iter=10000, tol=1e-6, eps=1e-6):
     return (pi, mu, var, ll, diff, iter, gamma)
 
 class GMM_2(BaseTimeSeriesModel):
-    def __init__(self, random_state=42):
+    def __init__(self, random_state=42, kmeans_n_init=10):
         self.random_state = random_state
+        self.kmeans_n_init = kmeans_n_init
         self.params = None
         self.bic = np.inf
+        self._risks = {}
 
-    def _init_params(self, x, eps = 1e-6, n_init=10):
+    def _init_params(self, x, eps=1e-6, n_init=None, seed=None):
+        if n_init is None:
+            n_init = self.kmeans_n_init
+        if seed is None:
+            seed = self.random_state
+
         x = np.asarray(x).reshape(-1, 1)
-
-        kmeans = KMeans(n_clusters=2, n_init=n_init, random_state=self.random_state)
+        kmeans = KMeans(n_clusters=2, n_init=n_init, random_state=seed)
         labels = kmeans.fit_predict(x)
 
         weights = np.empty(2, dtype=np.float64)
@@ -162,28 +169,33 @@ class GMM_2(BaseTimeSeriesModel):
         return np.sum(logsumexp(log_component_probs, axis=1))
     
     def fit(self, x, init_p=None):
+        self._risks.clear()
         if init_p is None:
-            params = self._init_params(x, n_init=10)
+            params = self._init_params(x)
         else:
             params = init_p
         pi, mu, var = params
 
         #Макcимизация лог-правдоподобия модели
         sol = EM(x, pi, mu, var)
-        
+        diff = sol[4]
+        if not np.isfinite(diff) or diff >= em_tol:
+            raise RuntimeError(f"EM не сошёлся, изменение лог-правдоподобия {diff}.")
+
         self.params = np.array([sol[0], sol[1], sol[2]])
         self.bic = -2 * sol[3] + 5*np.log(len(x))
 
         return sol
     
     def fit_n(self, x, n_init=10, pbar=None):
+        rng = np.random.default_rng(self.random_state)
         scores = []
         params = []
         sols = []
 
         for _ in range(n_init):
-            self.random_state = np.random.randint(0, 1000000)
-            pi, mu, var = self._init_params(x)
+            seed = int(rng.integers(0, 1000000))
+            pi, mu, var = self._init_params(x, seed=seed)
 
             sol = EM(x, pi, mu, var)
 
@@ -197,22 +209,24 @@ class GMM_2(BaseTimeSeriesModel):
         scores = np.asarray(scores)
 
         self.params = params[np.argmax(scores)]
+        self._risks.clear()
         self.bic = -2 * np.max(scores) + 5*np.log(len(x))
 
         return sols[np.argmax(scores)]
     
+    def predict_risk(self, alpha):
+        if alpha not in self._risks:
+            weights, mu, var = self.params
+            self._risks[alpha] = mixture_risk(alpha, weights, mu, np.sqrt(var))
+        return self._risks[alpha].copy()
+
+    def sample_tail(self, alpha, q, size, rng):
+        weights, mu, var = self.params
+        return mixture_sample_tail(q, weights, mu, np.sqrt(var), size, rng)
+
     def cdf(self, x, history=None):
-        weights, means, vars = self.params
-
-        x = np.asarray(x)
-
-        probs_k = norm.cdf(
-            x[:, None],
-            loc=means,
-            scale=np.sqrt(vars)
-        )
-
-        return probs_k @ weights
+        weights, mu, var = self.params
+        return mixture_cdf(np.asarray(x)[..., None], weights, mu, np.sqrt(var))
     
     def params_get(self):
         return self.params
